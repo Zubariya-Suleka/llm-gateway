@@ -27,6 +27,14 @@ run:
 setup-local:
     uv sync --extra local
 
+# also install the OTLP exporter, to send traces to Jaeger or another OTLP backend
+setup-tracing:
+    uv sync --extra otlp
+
+# Jaeger on http://127.0.0.1:16686, taking OTLP on :4318
+jaeger:
+    docker compose -f docker-compose.tracing.yml up -d
+
 # per-model latency / speed / cost summary, e.g. `just stats 1d`
 stats since="7d":
     uv run gateway stats --since {{since}}

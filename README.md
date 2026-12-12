@@ -5,7 +5,7 @@
 An OpenAI-compatible gateway that every project in this portfolio calls instead of calling Groq directly. Rate limits, retries, caching and per-request metrics live in one place, so every later project (SQL agent, evals, MCP server, trace review) gets them for free and is measured the same way.
 
 ## Demo
-_TBD: 1-minute recording of a benchmark run, the cached re-run, and `gateway stats`._
+Recording coming: a benchmark run, the cached re-run, `gateway stats` and one request's trace in Jaeger. The shot list is in [docs/demo.md](docs/demo.md).
 
 ## How it works
 
@@ -22,6 +22,7 @@ flowchart LR
     router -->|"local/"| local["SmolLM on CPU"]
     router -->|"mock/"| mock["mock provider"]
     gateway -.->|"one row per request"| db[("metrics.db")]
+    gateway -.->|"OpenTelemetry spans<br/>one trace per X-Trace-Id"| otel[("Jaeger / any OTLP backend")]
 ```
 
 The order of the layers is the main design decision:
@@ -39,6 +40,7 @@ Each layer in more detail:
 | Retry | Retries 429 and 5xx up to 5 attempts. Waits as long as `retry-after` says (plus up to 10% jitter); without it, uses exponential backoff with full jitter. Other 4xx errors are never retried. A `retry-after` over 60 s fails fast. | Jitter stops clients that failed together from retrying together. A daily quota shouldn't hold an HTTP request open for an hour. |
 | Rate limiter | Per model: token buckets for requests/min, tokens/min and output tokens/min (wait), and 24 h sliding windows for requests/day and tokens/day (refuse with 429). Each call reserves an estimate (cl100k prompt count + completion budget), and `reconcile` corrects it with the real `usage` afterwards. Prompt tokens Groq served from its prompt cache don't count, because Groq doesn't count them either. On restart, daily windows are rebuilt from the metrics table. | Groq's limits are per model, so each model's budget is tracked separately. Slowing down before Groq has to say 429 is cheaper than retrying after it does. |
 | Groq provider | Plain `httpx`, with no SDK. | Status codes and `retry-after` stay visible to our retry layer, and there's no hidden second retry loop. |
+| Tracing | OpenTelemetry spans per request: FastAPI's HTTP span, then `chat <model>`, `cache lookup`, and per attempt `rate limit wait` and the provider call. The `chat` span carries the same numbers as the metrics row (`gen_ai.usage.*`, cache status, attempts, latency, cost). Off unless `OTEL_EXPORTER` is set. | Every model call of one agent run shows up in one trace, with retries and rate-limit waits visible as their own spans. |
 | Metrics | One SQLite row per request. `tokens_per_sec` uses Groq's `usage.completion_time`, falling back to wall-clock time. `cached_tokens` records how much of the prompt Groq's prompt cache served. `est_cost_usd` uses paid-tier prices from `config/pricing.yaml`, with cached prompt tokens at their 50% discount. | The free tier costs $0. What the same traffic would cost on the paid tier is the number that matters. |
 
 `latency_ms` is the model call alone (or the cache lookup on a hit). `total_ms` also includes rate-limit waits and retries. Keeping them separate means the gateway's own throttling doesn't inflate the model latency numbers.
@@ -70,6 +72,21 @@ What failed at first, and how it was fixed:
 - **A rounding error hung the rate limiter.** A rate-limiter test hung because, after a refill, the bucket held 0.9999999 tokens for a 1-token request. Each retry slept for a time too small to move the clock, forever. The fix is a 1e-6 tolerance in the bucket check, and the test now covers it.
 - **A one-time model load wrecked p95.** The first local SmolLM run reported p95 = 230 s over 3 requests, because the first call included a ~4-minute torch import and weight load. The benchmark now makes one untimed warm-up call per model, and the local provider times `generate()` only.
 - **Tests downloaded the tokenizer every run.** The test suite re-downloaded tiktoken's vocabulary on every run (28 s). Now there's one cache directory in the repo, and CI caches it.
+
+## Tracing
+
+Every caller already sends `X-Trace-Id` (sql-agent sends its run id). The gateway turns it into one OpenTelemetry trace id, so all model calls of one agent run land in one trace:
+
+- An id that is already 32 hex characters is used as it is. Anything else is hashed (first 128 bits of its sha256), so the same run id always gives the same trace. `uv run gateway trace-id <run id>` prints the id to search for in Jaeger.
+- A W3C `traceparent` header wins: a caller that traces itself gets the gateway's spans as children of its own.
+
+```
+just setup-tracing    # adds the OTLP exporter
+just jaeger           # Jaeger UI on http://127.0.0.1:16686
+OTEL_EXPORTER=otlp just run
+```
+
+`OTEL_EXPORTER=console` prints spans to stdout instead, with nothing else to install. Tests check the span tree, the trace-id mapping, `traceparent` and error status on failed attempts.
 
 ## Run it
 
@@ -115,7 +132,7 @@ Without a key, these work:
 |---|---|
 | `POST /v1/chat/completions` | OpenAI request and response shape. Supports `tools`, `tool_choice`, `response_format`, `temperature`, `max_tokens`/`max_completion_tokens`. Unknown fields (e.g. `reasoning_effort`) pass through to the provider. Non-streaming only. |
 | `GET /healthz` | `{"status": "ok", "version": ..., "groq_key_configured": ...}` |
-| Request headers | `X-Project` (which repo is calling), `X-Trace-Id` (ties gateway rows to an agent run) |
+| Request headers | `X-Project` (which repo is calling), `X-Trace-Id` (ties gateway rows and spans to an agent run), `traceparent` (optional, W3C trace context) |
 | Response headers | `X-Cache: HIT \| MISS \| BYPASS` (BYPASS = not cacheable), `X-Attempts` |
 | Errors | OpenAI-style `{"error": {"message", "type", "code"}}`. Limiter refusals are 429 with `Retry-After`. |
 

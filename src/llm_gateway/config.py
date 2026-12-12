@@ -32,6 +32,10 @@ class Settings(BaseSettings):
     mock_latency_ms: float = 200.0
     mock_latency_jitter_ms: float = 50.0
 
+    # OpenTelemetry spans: none (off), console (print them) or otlp (needs the otlp extra;
+    # the endpoint comes from OTEL_EXPORTER_OTLP_ENDPOINT, default http://localhost:4318).
+    otel_exporter: str = "none"
+
     log_level: str = "INFO"
     host: str = "127.0.0.1"
     port: int = 8000
