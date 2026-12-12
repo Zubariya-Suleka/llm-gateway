@@ -1,0 +1,13 @@
+# Jaeger, to look at the gateway's OpenTelemetry traces locally.
+#   docker compose -f docker-compose.tracing.yml up -d    (or: just jaeger)
+# UI: http://127.0.0.1:16686   OTLP/HTTP in: http://127.0.0.1:4318
+name: llm-gateway-tracing
+
+services:
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0
+    ports:
+      - "127.0.0.1:16686:16686"  # UI
+      - "127.0.0.1:4318:4318"  # OTLP over HTTP
+    mem_limit: 512m
+    restart: unless-stopped

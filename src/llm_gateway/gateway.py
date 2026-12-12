@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
+from opentelemetry.trace import Span, SpanKind
+
 from llm_gateway.cache import ResponseCache, cache_key, is_cacheable
 from llm_gateway.config import Settings
 from llm_gateway.errors import GatewayError
@@ -29,6 +31,7 @@ from llm_gateway.retry import RetryPolicy
 from llm_gateway.router import resolve
 from llm_gateway.schemas import ChatCompletionRequest
 from llm_gateway.tokens import completion_budget, estimate_prompt_tokens
+from llm_gateway.tracing import mark_error, request_span, set_attributes, tracer
 
 log = logging.getLogger(__name__)
 
@@ -40,6 +43,27 @@ class Result:
     body: dict[str, Any]
     cache: CacheStatus  # BYPASS: not cacheable (temperature != 0)
     attempts: int
+
+
+def _annotate(span: Span, rec: RequestRecord) -> None:
+    """Copy the request's metrics row onto its span, so traces and metrics.db agree."""
+    set_attributes(
+        span,
+        {
+            "gen_ai.system": rec.provider,
+            "gen_ai.usage.input_tokens": rec.prompt_tokens,
+            "gen_ai.usage.output_tokens": rec.completion_tokens,
+            "gateway.cached_tokens": rec.cached_tokens,
+            "gateway.attempts": rec.attempts,
+            "gateway.latency_ms": round(rec.latency_ms, 1) if rec.latency_ms else None,
+            "gateway.total_ms": round(rec.total_ms, 1) if rec.total_ms else None,
+            "gateway.tokens_per_sec": rec.tokens_per_sec,
+            "gateway.est_cost_usd": rec.est_cost_usd,
+            "http.response.status_code": rec.status or None,
+        },
+    )
+    if rec.error:
+        mark_error(span, rec.status or 500, rec.error)
 
 
 class Gateway:
@@ -96,20 +120,36 @@ class Gateway:
         *,
         project: str | None = None,
         trace_id: str | None = None,
+        traceparent: str | None = None,
     ) -> Result:
         rec = RequestRecord(model=request.model, project=project, trace_id=trace_id)
         started = self._clock()
-        try:
-            return await self._complete(request, rec)
-        except GatewayError as exc:
-            rec.status, rec.error = exc.status_code, exc.message
-            raise
-        except Exception as exc:
-            rec.status, rec.error = 500, f"{type(exc).__name__}: {exc}"
-            raise
-        finally:
-            rec.total_ms = (self._clock() - started) * 1000
-            await self._record(rec)
+        with request_span(
+            f"chat {request.model}",
+            trace_id_header=trace_id,
+            traceparent=traceparent,
+            attributes={
+                "gen_ai.operation.name": "chat",
+                "gen_ai.request.model": request.model,
+                "gen_ai.request.temperature": request.temperature,
+                "gateway.project": project,
+                "gateway.trace_id": trace_id,
+            },
+        ) as span:
+            try:
+                result = await self._complete(request, rec)
+                set_attributes(span, {"gateway.cache": result.cache})
+                return result
+            except GatewayError as exc:
+                rec.status, rec.error = exc.status_code, exc.message
+                raise
+            except Exception as exc:
+                rec.status, rec.error = 500, f"{type(exc).__name__}: {exc}"
+                raise
+            finally:
+                rec.total_ms = (self._clock() - started) * 1000
+                _annotate(span, rec)
+                await self._record(rec)
 
     async def _complete(self, request: ChatCompletionRequest, rec: RequestRecord) -> Result:
         provider, model_id = resolve(request.model, self._providers)
@@ -119,7 +159,9 @@ class Gateway:
         if is_cacheable(request.temperature):
             key = cache_key(request.cache_material())
             lookup_started = self._clock()
-            cached = await asyncio.to_thread(self._cache.get, key)
+            with tracer.start_as_current_span("cache lookup") as lookup:
+                cached = await asyncio.to_thread(self._cache.get, key)
+                lookup.set_attribute("gateway.cache_hit", cached is not None)
             if cached is not None:
                 usage = cached.get("usage") or {}
                 rec.cache_hit, rec.status = True, 200
@@ -136,13 +178,29 @@ class Gateway:
         )
 
         async def attempt(n: int) -> dict[str, Any]:
-            await self._limiter.acquire(request.model, reserved)
-            rec.attempts = n
-            call_started = self._clock()
-            try:
-                return await provider.complete(model_id, payload)
-            finally:
-                rec.latency_ms = (self._clock() - call_started) * 1000
+            with tracer.start_as_current_span(
+                f"attempt {n}", attributes={"gateway.attempt": n}
+            ) as span:
+                with tracer.start_as_current_span("rate limit wait"):
+                    await self._limiter.acquire(request.model, reserved)
+                rec.attempts = n
+                call_started = self._clock()
+                try:
+                    with tracer.start_as_current_span(
+                        f"{provider.name} {model_id}",
+                        kind=SpanKind.CLIENT,
+                        attributes={"gen_ai.system": provider.name},
+                        record_exception=False,
+                        set_status_on_exception=False,
+                    ) as call:
+                        try:
+                            return await provider.complete(model_id, payload)
+                        except GatewayError as exc:
+                            mark_error(call, exc.status_code, exc.message)
+                            mark_error(span, exc.status_code, exc.message)
+                            raise
+                finally:
+                    rec.latency_ms = (self._clock() - call_started) * 1000
 
         body = {**await self._retry.run(attempt), "model": request.model}
         self._account_usage(rec, body, reserved)
