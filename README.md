@@ -5,7 +5,7 @@
 An OpenAI-compatible gateway that every project in this portfolio calls instead of calling Groq directly. Rate limits, retries, caching and per-request metrics live in one place, so every later project (SQL agent, evals, MCP server, trace review) gets them for free and is measured the same way.
 
 ## Demo
-_TBD: 1-minute recording of a benchmark run, the cached re-run, and `gateway stats`._
+Recording coming: a benchmark run, the cached re-run, `gateway stats` and one request's trace in Jaeger. The shot list is in [docs/demo.md](docs/demo.md).
 
 ## How it works
 
